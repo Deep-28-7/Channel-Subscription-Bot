@@ -1,79 +1,36 @@
 """
-Telegram Paid Channel Subscription Bot
+Telegram Paid Channel Subscription Bot  (MongoDB version)
 - Multi channel, multi plan (price + days)
 - UPI QR per amount, screenshot -> admin approve/reject
 - One-time invite link after approval
 - Coupons (percent / flat), auto-expiry removal
 - Full admin panel (/admin): channels, plans, coupons, UPI, texts
-Run:  BOT_TOKEN=xxx ADMIN_IDS=12345,67890 DATABASE_URL=postgres://... CONTACT_USERNAME=@yourname python bot.py
+
+ENV: BOT_TOKEN, ADMIN_IDS (comma), DATABASE_URL (MongoDB url), CONTACT_USERNAME, DB_NAME (optional)
 """
-import io, os, time, html, sqlite3, logging
+import io, os, time, html, logging
 from urllib.parse import quote
 
 import qrcode
+from pymongo import MongoClient, ReturnDocument
 from telegram import InlineKeyboardButton as Btn, InlineKeyboardMarkup as Markup, Update
 from telegram.ext import (Application, CommandHandler, CallbackQueryHandler,
                           MessageHandler, ContextTypes, filters)
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "PUT_YOUR_BOT_TOKEN")
 ADMINS = {int(x) for x in os.getenv("ADMIN_IDS", "123456789").split(",") if x.strip()}
+MONGO_URL = (os.getenv("DATABASE_URL") or os.getenv("MONGO_URL") or "").strip()
+DB_NAME = os.getenv("DB_NAME", "subbot")
+CONTACT = os.getenv("CONTACT_USERNAME", "").strip().lstrip("@")
 DEFAULT_UPI = "acharjee-1@ptaxis"
 
 logging.basicConfig(level=logging.INFO)
 esc = html.escape
 
-# ---------------------------------------------------------------- DB
-DATABASE_URL = os.getenv("DATABASE_URL", "").strip()   # Postgres URL (Render). Khali ho to local sqlite use hoga
-DB_PATH = os.getenv("DB_PATH", "bot.db")
-CONTACT = os.getenv("CONTACT_USERNAME", "").strip().lstrip("@")
-PG = bool(DATABASE_URL)
-
-if PG:
-    import psycopg2
-    from psycopg2.extras import RealDictCursor
-    db = None
-else:
-    db = sqlite3.connect(DB_PATH, check_same_thread=False)
-    db.row_factory = sqlite3.Row
-
-
-def execute(sql, args=()):
-    global db
-    if not PG:
-        return db.execute(sql, args)
-    sql = sql.replace("?", "%s")
-    for attempt in (1, 2):
-        try:
-            if db is None or db.closed:
-                db = psycopg2.connect(DATABASE_URL, cursor_factory=RealDictCursor)
-                db.autocommit = True
-            cur = db.cursor()
-            cur.execute(sql, args)
-            return cur
-        except (psycopg2.OperationalError, psycopg2.InterfaceError):
-            try:
-                db.close()
-            except Exception:
-                pass
-            if attempt == 2:
-                raise
-
-
-PK = "SERIAL PRIMARY KEY" if PG else "INTEGER PRIMARY KEY AUTOINCREMENT"
-SCHEMA = f"""
-CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
-CREATE TABLE IF NOT EXISTS channels(id {PK}, chat_id BIGINT, name TEXT);
-CREATE TABLE IF NOT EXISTS plans(id {PK}, channel_id INTEGER, days INTEGER, price INTEGER);
-CREATE TABLE IF NOT EXISTS coupons(code TEXT PRIMARY KEY, kind TEXT, value INTEGER, max_uses INTEGER, used INTEGER DEFAULT 0);
-CREATE TABLE IF NOT EXISTS payments(id {PK}, user_id BIGINT, username TEXT, plan_id INTEGER,
-    amount INTEGER, coupon TEXT, file_id TEXT, ftype TEXT, status TEXT DEFAULT 'pending', created BIGINT);
-CREATE TABLE IF NOT EXISTS subs(user_id BIGINT, channel_id INTEGER, expires BIGINT, PRIMARY KEY(user_id, channel_id));
-"""
-for _stmt in SCHEMA.split(";"):
-    if _stmt.strip():
-        execute(_stmt)
-if not PG:
-    db.commit()
+# ---------------------------------------------------------------- DB (MongoDB)
+client = MongoClient(MONGO_URL, serverSelectionTimeoutMS=20000)
+M = client[DB_NAME]
+NOID = {"_id": 0}
 
 DEFAULTS = {
     "upi": DEFAULT_UPI,
@@ -84,18 +41,42 @@ DEFAULTS = {
 }
 
 
-def run(sql, args=()):
-    if PG and sql.lstrip().upper().startswith("INSERT INTO") and "ON CONFLICT" not in sql.upper():
-        return execute(sql + " RETURNING id", args).fetchone()["id"]
-    cur = execute(sql, args)
-    if not PG:
-        db.commit()
-        return cur.lastrowid
+def next_id(name):
+    r = M.counters.find_one_and_update({"_id": name}, {"$inc": {"n": 1}}, upsert=True,
+                                       return_document=ReturnDocument.AFTER)
+    return r["n"]
 
 
-def q(sql, args=(), one=False):
-    cur = execute(sql, args)
-    return cur.fetchone() if one else cur.fetchall()
+def get(key):
+    d = M.settings.find_one({"_id": key})
+    return d["value"] if d else DEFAULTS[key]
+
+
+def put(key, val):
+    M.settings.update_one({"_id": key}, {"$set": {"value": val}}, upsert=True)
+
+
+def channels_all():
+    return list(M.channels.find({}, NOID).sort("id", 1))
+
+
+def channel(cid):
+    return M.channels.find_one({"id": int(cid)}, NOID)
+
+
+def plans_of(cid):
+    return list(M.plans.find({"channel_id": int(cid)}, NOID).sort("days", 1))
+
+
+def plan_info(pid):
+    """plan + channel name + chat_id"""
+    p = M.plans.find_one({"id": int(pid)}, NOID)
+    if not p:
+        return None
+    c = channel(p["channel_id"]) or {}
+    p["name"] = c.get("name", "?")
+    p["chat_id"] = c.get("chat_id")
+    return p
 
 
 def contact_line():
@@ -106,21 +87,16 @@ def contact_btn():
     return [Btn("📞 Contact / Support", url=f"https://t.me/{CONTACT}")] if CONTACT else None
 
 
-def get(key):
-    r = q("SELECT value FROM settings WHERE key=?", (key,), one=True)
-    return r["value"] if r else DEFAULTS[key]
-
-
-def put(key, val):
-    run("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, val))
-
-
 def is_admin(uid):
     return uid in ADMINS
 
 
 def plan_label(p):
     return f"{p['days']} Days – ₹{p['price']}"
+
+
+def fmt_date(ts):
+    return time.strftime("%d %b %Y", time.localtime(ts))
 
 
 # ---------------------------------------------------------------- helpers
@@ -148,7 +124,7 @@ def make_qr(amount, note):
 
 
 def check_coupon(code):
-    c = q("SELECT * FROM coupons WHERE code=?", (code.upper(),), one=True)
+    c = M.coupons.find_one({"code": code.strip().upper()}, NOID)
     if not c:
         return None, "❌ Coupon galat hai."
     if c["max_uses"] and c["used"] >= c["max_uses"]:
@@ -169,13 +145,13 @@ def final_price(price, c):
 # ---------------------------------------------------------------- user side
 async def home(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.pop("await", None)
-    chs = q("SELECT * FROM channels ORDER BY id")
+    chs = channels_all()
     if not chs:
         return await show(update, "Abhi koi channel available nahi hai.")
     text = get("welcome") + "\n\n"
     for c in chs:
         text += f"📺 <b>{esc(c['name'])}</b>\n"
-        for p in q("SELECT * FROM plans WHERE channel_id=? ORDER BY days", (c["id"],)):
+        for p in plans_of(c["id"]):
             text += f"   • {plan_label(p)}\n"
         text += "\n"
     text += contact_line()
@@ -197,23 +173,25 @@ async def user_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await home(update, context)
 
     if cmd == "my":
-        rows = q("SELECT s.expires, c.name FROM subs s JOIN channels c ON c.id=s.channel_id WHERE s.user_id=?",
-                 (qy.from_user.id,))
-        text = "📋 <b>Aapki subscriptions</b>\n\n"
-        text += "\n".join(f"• {esc(r['name'])} – {time.strftime('%d %b %Y', time.localtime(r['expires']))} tak"
-                          for r in rows) if rows else "Abhi koi active subscription nahi."
+        lines = []
+        for r in M.subs.find({"user_id": qy.from_user.id}, NOID):
+            c = channel(r["channel_id"])
+            if c:
+                lines.append(f"• {esc(c['name'])} – {fmt_date(r['expires'])} tak")
+        text = "📋 <b>Aapki subscriptions</b>\n\n" + ("\n".join(lines) if lines else "Abhi koi active subscription nahi.")
         return await show(update, text, [[Btn("⬅️ Back", callback_data="home")]])
 
     if cmd == "ch":
-        c = q("SELECT * FROM channels WHERE id=?", (d[1],), one=True)
-        plans = q("SELECT * FROM plans WHERE channel_id=? ORDER BY days", (d[1],))
-        kb = [[Btn(plan_label(p), callback_data=f"pl:{p['id']}")] for p in plans]
+        c = channel(d[1])
+        if not c:
+            return await home(update, context)
+        kb = [[Btn(plan_label(p), callback_data=f"pl:{p['id']}")] for p in plans_of(d[1])]
         kb.append([Btn("⬅️ Back", callback_data="home")])
         return await show(update, f"📺 <b>{esc(c['name'])}</b>\nPlan chuno:", kb)
 
     if cmd in ("pl", "cp", "pay"):
         pid = int(d[1])
-        p = q("SELECT p.*, c.name FROM plans p JOIN channels c ON c.id=p.channel_id WHERE p.id=?", (pid,), one=True)
+        p = plan_info(pid)
         if not p:
             return await show(update, "Plan nahi mila.")
         order = ud.get("order")
@@ -229,7 +207,7 @@ async def user_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return await show(update, "🎟 Apna coupon code bhejo:")
 
         if cmd == "pl":
-            text = (f"📺 <b>{esc(p['name'])}</b>\n⏳ {p['days']} Days\n💰 Price: ₹{p['price']}")
+            text = f"📺 <b>{esc(p['name'])}</b>\n⏳ {p['days']} Days\n💰 Price: ₹{p['price']}"
             if coupon:
                 text += f"\n🎟 Coupon <b>{esc(coupon['code'])}</b> lagaya\n✅ Final: <b>₹{amount}</b>"
             kb = [[Btn("🎟 Coupon lagao", callback_data=f"cp:{pid}")],
@@ -261,7 +239,7 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return await update.message.reply_text(err)
         ud["order"]["coupon"] = c["code"]
         pid = ud["order"]["plan"]
-        p = q("SELECT * FROM plans WHERE id=?", (pid,), one=True)
+        p = plan_info(pid)
         amount = final_price(p["price"], c)
         return await update.message.reply_text(
             f"✅ Coupon lag gaya! Final price: ₹{amount}",
@@ -281,29 +259,31 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             else:
                 chat_id = int(txt)
             chat = await context.bot.get_chat(chat_id)
-            cid = run("INSERT INTO channels(chat_id,name) VALUES(?,?)", (chat_id, chat.title))
+            cid = next_id("channels")
+            M.channels.insert_one({"id": cid, "chat_id": chat_id, "name": chat.title})
             return await m.reply_text(f"✅ Channel add: {chat.title}\nAb plan add karo.",
                                       reply_markup=Markup([[Btn("➕ Plan add", callback_data=f"a:addpl:{cid}")]]))
         if mode.startswith("addpl:"):
+            cid = int(mode.split(":")[1])
             days, price = txt.split()
-            run("INSERT INTO plans(channel_id,days,price) VALUES(?,?,?)", (mode.split(":")[1], int(days), int(price)))
+            M.plans.insert_one({"id": next_id("plans"), "channel_id": cid, "days": int(days), "price": int(price)})
             return await update.message.reply_text("✅ Plan add ho gaya.", reply_markup=Markup(
-                [[Btn("➕ Ek aur plan", callback_data=f"a:addpl:{mode.split(':')[1]}")],
+                [[Btn("➕ Ek aur plan", callback_data=f"a:addpl:{cid}")],
                  [Btn("⬅️ Admin Panel", callback_data="a:home")]]))
         if mode.startswith("pr:"):
-            run("UPDATE plans SET price=? WHERE id=?", (int(txt), mode.split(":")[1]))
+            M.plans.update_one({"id": int(mode.split(":")[1])}, {"$set": {"price": int(txt)}})
             return await update.message.reply_text("✅ Price update ho gaya.", reply_markup=back)
         if mode == "addcp":
             parts = txt.split()
             code, val = parts[0].upper(), parts[1]
             kind = "percent" if val.endswith("%") else "flat"
             max_uses = int(parts[2]) if len(parts) > 2 else 0
-            run("INSERT INTO coupons(code,kind,value,max_uses,used) VALUES(?,?,?,?,0) ON CONFLICT(code) DO UPDATE SET "
-                "kind=excluded.kind, value=excluded.value, max_uses=excluded.max_uses, used=0",
-                (code, kind, int(val.rstrip("%")), max_uses))
+            M.coupons.replace_one({"code": code}, {"code": code, "kind": kind, "value": int(val.rstrip("%")),
+                                                   "max_uses": max_uses, "used": 0}, upsert=True)
             return await update.message.reply_text(f"✅ Coupon {code} ban gaya.", reply_markup=back)
         if mode.startswith("set:"):
-            put(mode.split(":")[1], update.message.text_html if mode.split(":")[1] in ("welcome", "pay_note", "success") else txt)
+            key = mode.split(":")[1]
+            put(key, update.message.text_html if key in ("welcome", "pay_note", "success") else txt)
             return await update.message.reply_text("✅ Save ho gaya.", reply_markup=back)
     except Exception as e:
         await update.message.reply_text(f"❌ Format galat hai ya error: {e}", reply_markup=back)
@@ -322,11 +302,13 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         return
     u = update.effective_user
-    pid = run("INSERT INTO payments(user_id,username,plan_id,amount,coupon,file_id,ftype,created) VALUES(?,?,?,?,?,?,?,?)",
-              (u.id, u.username or "", pay["plan"], pay["amount"], pay["coupon"], file_id, ftype, int(time.time())))
+    pid = next_id("payments")
+    M.payments.insert_one({"id": pid, "user_id": u.id, "username": u.username or "", "plan_id": pay["plan"],
+                           "amount": pay["amount"], "coupon": pay["coupon"], "file_id": file_id,
+                           "ftype": ftype, "status": "pending", "created": int(time.time())})
     ud.pop("paying", None)
     ud.pop("order", None)
-    p = q("SELECT p.*, c.name FROM plans p JOIN channels c ON c.id=p.channel_id WHERE p.id=?", (pay["plan"],), one=True)
+    p = plan_info(pay["plan"])
     caption = (f"💰 <b>New Payment #{pid}</b>\n👤 {esc(u.full_name)} "
                f"{'(@' + u.username + ')' if u.username else ''} <code>{u.id}</code>\n"
                f"📺 {esc(p['name'])} – {p['days']} Days\n💵 ₹{pay['amount']}"
@@ -340,7 +322,8 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await context.bot.send_document(a, file_id, caption=caption, parse_mode="HTML", reply_markup=kb)
         except Exception as e:
             logging.warning("admin notify failed %s: %s", a, e)
-    await m.reply_text("✅ Screenshot mil gaya! Admin check karke approve karega, aapko yahin notification aayega." + contact_line())
+    await m.reply_text("✅ Screenshot mil gaya! Admin check karke approve karega, aapko yahin notification aayega."
+                       + contact_line())
 
 
 # ---------------------------------------------------------------- approve / reject
@@ -349,29 +332,31 @@ async def decide(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(qy.from_user.id):
         return await qy.answer("Only admin", show_alert=True)
     action, pid = qy.data.split(":")
-    p = q("SELECT * FROM payments WHERE id=?", (pid,), one=True)
-    if not p or p["status"] != "pending":
+    pid = int(pid)
+    new_status = "approved" if action == "ok" else "rejected"
+    # atomic: sirf pending payment hi process hoga (double click safe)
+    p = M.payments.find_one_and_update({"id": pid, "status": "pending"}, {"$set": {"status": new_status}},
+                                       projection=NOID, return_document=ReturnDocument.BEFORE)
+    if not p:
         return await qy.answer("Already processed", show_alert=True)
-    plan = q("SELECT p.*, c.name, c.chat_id FROM plans p JOIN channels c ON c.id=p.channel_id WHERE p.id=?",
-             (p["plan_id"],), one=True)
     await qy.answer()
 
     if action == "no":
-        run("UPDATE payments SET status='rejected' WHERE id=?", (pid,))
         await context.bot.send_message(
-            p["user_id"], f"❌ Aapka payment #{pid} <b>approve nahi hua</b>.\nAgar payment ho chuka hai to sahi screenshot ke saath dobara try karo." + contact_line(),
+            p["user_id"], f"❌ Aapka payment #{pid} <b>approve nahi hua</b>.\n"
+                          f"Agar payment ho chuka hai to sahi screenshot ke saath dobara try karo." + contact_line(),
             parse_mode="HTML")
         status = "❌ REJECTED"
     else:
+        plan = plan_info(p["plan_id"])
         now = int(time.time())
-        cur = q("SELECT expires FROM subs WHERE user_id=? AND channel_id=?", (p["user_id"], plan["channel_id"]), one=True)
+        cur = M.subs.find_one({"user_id": p["user_id"], "channel_id": plan["channel_id"]})
         start = cur["expires"] if cur and cur["expires"] > now else now
         expires = start + plan["days"] * 86400
-        run("INSERT INTO subs(user_id,channel_id,expires) VALUES(?,?,?) ON CONFLICT(user_id,channel_id) "
-            "DO UPDATE SET expires=excluded.expires", (p["user_id"], plan["channel_id"], expires))
-        run("UPDATE payments SET status='approved' WHERE id=?", (pid,))
+        M.subs.update_one({"user_id": p["user_id"], "channel_id": plan["channel_id"]},
+                          {"$set": {"expires": expires}}, upsert=True)
         if p["coupon"]:
-            run("UPDATE coupons SET used=used+1 WHERE code=?", (p["coupon"],))
+            M.coupons.update_one({"code": p["coupon"]}, {"$inc": {"used": 1}})
         try:
             await context.bot.unban_chat_member(plan["chat_id"], p["user_id"], only_if_banned=True)
             link = await context.bot.create_chat_invite_link(plan["chat_id"], member_limit=1,
@@ -380,7 +365,7 @@ async def decide(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 p["user_id"],
                 f"{get('success')}\n\n📺 <b>{esc(plan['name'])}</b>\n🔗 {link.invite_link}\n\n"
                 f"⚠️ Ye link sirf <b>1 baar</b> aur 24 ghante tak chalega.\n"
-                f"⏳ Valid till: {time.strftime('%d %b %Y', time.localtime(expires))}" + contact_line(),
+                f"⏳ Valid till: {fmt_date(expires)}" + contact_line(),
                 parse_mode="HTML")
             status = "✅ APPROVED"
         except Exception as e:
@@ -396,20 +381,22 @@ async def decide(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ---------------------------------------------------------------- expiry job
 async def expire_job(context: ContextTypes.DEFAULT_TYPE):
     now = int(time.time())
-    rows = q("SELECT s.*, c.chat_id, c.name FROM subs s JOIN channels c ON c.id=s.channel_id WHERE s.expires<?", (now,))
-    for r in rows:
-        try:
-            await context.bot.ban_chat_member(r["chat_id"], r["user_id"])
-            await context.bot.unban_chat_member(r["chat_id"], r["user_id"], only_if_banned=True)
-        except Exception as e:
-            logging.warning("remove failed: %s", e)
-        run("DELETE FROM subs WHERE user_id=? AND channel_id=?", (r["user_id"], r["channel_id"]))
-        try:
-            await context.bot.send_message(
-                r["user_id"], f"⏰ <b>{esc(r['name'])}</b> ki subscription khatam ho gayi. Renew ke liye /start dabao." + contact_line(),
-                parse_mode="HTML")
-        except Exception:
-            pass
+    for r in list(M.subs.find({"expires": {"$lt": now}}, NOID)):
+        c = channel(r["channel_id"])
+        if c:
+            try:
+                await context.bot.ban_chat_member(c["chat_id"], r["user_id"])
+                await context.bot.unban_chat_member(c["chat_id"], r["user_id"], only_if_banned=True)
+            except Exception as e:
+                logging.warning("remove failed: %s", e)
+        M.subs.delete_one({"user_id": r["user_id"], "channel_id": r["channel_id"]})
+        if c:
+            try:
+                await context.bot.send_message(
+                    r["user_id"], f"⏰ <b>{esc(c['name'])}</b> ki subscription khatam ho gayi. "
+                                  f"Renew ke liye /start dabao." + contact_line(), parse_mode="HTML")
+            except Exception:
+                pass
 
 
 # ---------------------------------------------------------------- admin panel
@@ -450,14 +437,14 @@ async def admin_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
                                   "<b>admin</b> banao (invite users permission ke saath).")
 
     if cmd == "chs":
-        kb = [[Btn(f"📺 {c['name']}", callback_data=f"a:ch:{c['id']}")] for c in q("SELECT * FROM channels")]
+        kb = [[Btn(f"📺 {c['name']}", callback_data=f"a:ch:{c['id']}")] for c in channels_all()]
         kb.append(back)
         return await show(update, "Channel chuno:", kb)
 
     if cmd == "ch":
-        c = q("SELECT * FROM channels WHERE id=?", (d[2],), one=True)
+        c = channel(d[2])
         kb = []
-        for p in q("SELECT * FROM plans WHERE channel_id=? ORDER BY days", (d[2],)):
+        for p in plans_of(d[2]):
             kb.append([Btn(plan_label(p), callback_data="a:noop"),
                        Btn("✏️ Price", callback_data=f"a:pr:{p['id']}"),
                        Btn("🗑", callback_data=f"a:delpl:{p['id']}:{d[2]}")])
@@ -476,16 +463,16 @@ async def admin_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await show(update, "Naya price bhejo (sirf number):")
 
     if cmd == "delpl":
-        run("DELETE FROM plans WHERE id=?", (d[2],))
+        M.plans.delete_one({"id": int(d[2])})
         return await show(update, "🗑 Plan delete ho gaya.", [[Btn("⬅️ Back", callback_data=f"a:ch:{d[3]}")]])
 
     if cmd == "delch":
-        run("DELETE FROM plans WHERE channel_id=?", (d[2],))
-        run("DELETE FROM channels WHERE id=?", (d[2],))
+        M.plans.delete_many({"channel_id": int(d[2])})
+        M.channels.delete_one({"id": int(d[2])})
         return await show(update, "🗑 Channel delete ho gaya.", [back])
 
     if cmd == "cps":
-        rows = q("SELECT * FROM coupons")
+        rows = list(M.coupons.find({}, NOID))
         text = "🎟 <b>Coupons</b>\n\n"
         kb = []
         for c in rows:
@@ -506,7 +493,7 @@ async def admin_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
                                   "• 10 log ke liye: <code>SAVE20 20% 10</code>")
 
     if cmd == "delcp":
-        run("DELETE FROM coupons WHERE code=?", (d[2],))
+        M.coupons.delete_one({"code": d[2]})
         return await show(update, "🗑 Coupon delete ho gaya.", [[Btn("⬅️ Back", callback_data="a:cps")]])
 
     if cmd == "set":
@@ -515,7 +502,7 @@ async def admin_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
               [Btn("👋 Welcome message", callback_data="a:set:welcome")],
               [Btn("📝 Payment note (QR ke neeche)", callback_data="a:set:pay_note")],
               [Btn("🎉 Success message", callback_data="a:set:success")], back]
-        text = (f"⚙️ <b>Settings</b>\n\nUPI: <code>{esc(get('upi'))}</code>\nPayee: {esc(get('payee'))}")
+        text = f"⚙️ <b>Settings</b>\n\nUPI: <code>{esc(get('upi'))}</code>\nPayee: {esc(get('payee'))}"
         if len(d) == 2:
             return await show(update, text, kb)
         key = d[2]
@@ -523,9 +510,11 @@ async def admin_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await show(update, f"Naya <b>{key}</b> bhejo (HTML formatting bold/italic chalega):\n\nAbhi:\n{get(key)}")
 
     if cmd == "stats":
-        users = q("SELECT COUNT(DISTINCT user_id) n FROM subs", one=True)["n"]
-        rev = q("SELECT COALESCE(SUM(amount),0) n FROM payments WHERE status='approved'", one=True)["n"]
-        pend = q("SELECT COUNT(*) n FROM payments WHERE status='pending'", one=True)["n"]
+        users = len(M.subs.distinct("user_id"))
+        agg = list(M.payments.aggregate([{"$match": {"status": "approved"}},
+                                         {"$group": {"_id": None, "t": {"$sum": "$amount"}}}]))
+        rev = agg[0]["t"] if agg else 0
+        pend = M.payments.count_documents({"status": "pending"})
         return await show(update, f"📊 Active subscribers: {users}\n💰 Total revenue: ₹{rev}\n⏳ Pending: {pend}", [back])
 
 
