@@ -5,7 +5,7 @@ Telegram Paid Channel Subscription Bot
 - One-time invite link after approval
 - Coupons (percent / flat), auto-expiry removal
 - Full admin panel (/admin): channels, plans, coupons, UPI, texts
-Run:  BOT_TOKEN=xxx ADMIN_IDS=12345,67890 python bot.py
+Run:  BOT_TOKEN=xxx ADMIN_IDS=12345,67890 DATABASE_URL=postgres://... CONTACT_USERNAME=@yourname python bot.py
 """
 import io, os, time, html, sqlite3, logging
 from urllib.parse import quote
@@ -23,17 +23,57 @@ logging.basicConfig(level=logging.INFO)
 esc = html.escape
 
 # ---------------------------------------------------------------- DB
-db = sqlite3.connect("bot.db", check_same_thread=False)
-db.row_factory = sqlite3.Row
-db.executescript("""
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()   # Postgres URL (Render). Khali ho to local sqlite use hoga
+DB_PATH = os.getenv("DB_PATH", "bot.db")
+CONTACT = os.getenv("CONTACT_USERNAME", "").strip().lstrip("@")
+PG = bool(DATABASE_URL)
+
+if PG:
+    import psycopg2
+    from psycopg2.extras import RealDictCursor
+    db = None
+else:
+    db = sqlite3.connect(DB_PATH, check_same_thread=False)
+    db.row_factory = sqlite3.Row
+
+
+def execute(sql, args=()):
+    global db
+    if not PG:
+        return db.execute(sql, args)
+    sql = sql.replace("?", "%s")
+    for attempt in (1, 2):
+        try:
+            if db is None or db.closed:
+                db = psycopg2.connect(DATABASE_URL, cursor_factory=RealDictCursor)
+                db.autocommit = True
+            cur = db.cursor()
+            cur.execute(sql, args)
+            return cur
+        except (psycopg2.OperationalError, psycopg2.InterfaceError):
+            try:
+                db.close()
+            except Exception:
+                pass
+            if attempt == 2:
+                raise
+
+
+PK = "SERIAL PRIMARY KEY" if PG else "INTEGER PRIMARY KEY AUTOINCREMENT"
+SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
-CREATE TABLE IF NOT EXISTS channels(id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER, name TEXT);
-CREATE TABLE IF NOT EXISTS plans(id INTEGER PRIMARY KEY AUTOINCREMENT, channel_id INTEGER, days INTEGER, price INTEGER);
+CREATE TABLE IF NOT EXISTS channels(id {PK}, chat_id BIGINT, name TEXT);
+CREATE TABLE IF NOT EXISTS plans(id {PK}, channel_id INTEGER, days INTEGER, price INTEGER);
 CREATE TABLE IF NOT EXISTS coupons(code TEXT PRIMARY KEY, kind TEXT, value INTEGER, max_uses INTEGER, used INTEGER DEFAULT 0);
-CREATE TABLE IF NOT EXISTS payments(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, username TEXT, plan_id INTEGER,
-    amount INTEGER, coupon TEXT, file_id TEXT, ftype TEXT, status TEXT DEFAULT 'pending', created INTEGER);
-CREATE TABLE IF NOT EXISTS subs(user_id INTEGER, channel_id INTEGER, expires INTEGER, PRIMARY KEY(user_id, channel_id));
-""")
+CREATE TABLE IF NOT EXISTS payments(id {PK}, user_id BIGINT, username TEXT, plan_id INTEGER,
+    amount INTEGER, coupon TEXT, file_id TEXT, ftype TEXT, status TEXT DEFAULT 'pending', created BIGINT);
+CREATE TABLE IF NOT EXISTS subs(user_id BIGINT, channel_id INTEGER, expires BIGINT, PRIMARY KEY(user_id, channel_id));
+"""
+for _stmt in SCHEMA.split(";"):
+    if _stmt.strip():
+        execute(_stmt)
+if not PG:
+    db.commit()
 
 DEFAULTS = {
     "upi": DEFAULT_UPI,
@@ -45,14 +85,25 @@ DEFAULTS = {
 
 
 def run(sql, args=()):
-    cur = db.execute(sql, args)
-    db.commit()
-    return cur.lastrowid
+    if PG and sql.lstrip().upper().startswith("INSERT INTO") and "ON CONFLICT" not in sql.upper():
+        return execute(sql + " RETURNING id", args).fetchone()["id"]
+    cur = execute(sql, args)
+    if not PG:
+        db.commit()
+        return cur.lastrowid
 
 
 def q(sql, args=(), one=False):
-    cur = db.execute(sql, args)
+    cur = execute(sql, args)
     return cur.fetchone() if one else cur.fetchall()
+
+
+def contact_line():
+    return f"\n\n📞 Koi problem ho to contact karo: @{CONTACT}" if CONTACT else ""
+
+
+def contact_btn():
+    return [Btn("📞 Contact / Support", url=f"https://t.me/{CONTACT}")] if CONTACT else None
 
 
 def get(key):
@@ -127,8 +178,11 @@ async def home(update: Update, context: ContextTypes.DEFAULT_TYPE):
         for p in q("SELECT * FROM plans WHERE channel_id=? ORDER BY days", (c["id"],)):
             text += f"   • {plan_label(p)}\n"
         text += "\n"
+    text += contact_line()
     kb = [[Btn(f"📺 {c['name']}", callback_data=f"ch:{c['id']}")] for c in chs]
     kb.append([Btn("📋 My Subscriptions", callback_data="my")])
+    if contact_btn():
+        kb.append(contact_btn())
     await show(update, text, kb)
 
 
@@ -186,7 +240,7 @@ async def user_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if cmd == "pay":
             ud["paying"] = {"plan": pid, "amount": amount, "coupon": coupon["code"] if coupon else None}
             caption = (f"💳 <b>₹{amount}</b> pay karo – {esc(p['name'])} ({p['days']} Days)\n\n"
-                       f"UPI ID: <code>{esc(get('upi'))}</code>\n\n{get('pay_note')}")
+                       f"UPI ID: <code>{esc(get('upi'))}</code>\n\n{get('pay_note')}{contact_line()}")
             await qy.message.reply_photo(make_qr(amount, f"Sub{pid}"), caption=caption, parse_mode="HTML",
                                          reply_markup=Markup([[Btn("❌ Cancel", callback_data="home")]]))
 
@@ -244,7 +298,8 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             code, val = parts[0].upper(), parts[1]
             kind = "percent" if val.endswith("%") else "flat"
             max_uses = int(parts[2]) if len(parts) > 2 else 0
-            run("INSERT OR REPLACE INTO coupons(code,kind,value,max_uses,used) VALUES(?,?,?,?,0)",
+            run("INSERT INTO coupons(code,kind,value,max_uses,used) VALUES(?,?,?,?,0) ON CONFLICT(code) DO UPDATE SET "
+                "kind=excluded.kind, value=excluded.value, max_uses=excluded.max_uses, used=0",
                 (code, kind, int(val.rstrip("%")), max_uses))
             return await update.message.reply_text(f"✅ Coupon {code} ban gaya.", reply_markup=back)
         if mode.startswith("set:"):
@@ -285,7 +340,7 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await context.bot.send_document(a, file_id, caption=caption, parse_mode="HTML", reply_markup=kb)
         except Exception as e:
             logging.warning("admin notify failed %s: %s", a, e)
-    await m.reply_text("✅ Screenshot mil gaya! Admin check karke approve karega, aapko yahin notification aayega.")
+    await m.reply_text("✅ Screenshot mil gaya! Admin check karke approve karega, aapko yahin notification aayega." + contact_line())
 
 
 # ---------------------------------------------------------------- approve / reject
@@ -304,7 +359,7 @@ async def decide(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if action == "no":
         run("UPDATE payments SET status='rejected' WHERE id=?", (pid,))
         await context.bot.send_message(
-            p["user_id"], f"❌ Aapka payment #{pid} <b>approve nahi hua</b>.\nAgar payment ho chuka hai to sahi screenshot ke saath dobara try karo.",
+            p["user_id"], f"❌ Aapka payment #{pid} <b>approve nahi hua</b>.\nAgar payment ho chuka hai to sahi screenshot ke saath dobara try karo." + contact_line(),
             parse_mode="HTML")
         status = "❌ REJECTED"
     else:
@@ -312,7 +367,8 @@ async def decide(update: Update, context: ContextTypes.DEFAULT_TYPE):
         cur = q("SELECT expires FROM subs WHERE user_id=? AND channel_id=?", (p["user_id"], plan["channel_id"]), one=True)
         start = cur["expires"] if cur and cur["expires"] > now else now
         expires = start + plan["days"] * 86400
-        run("INSERT OR REPLACE INTO subs(user_id,channel_id,expires) VALUES(?,?,?)", (p["user_id"], plan["channel_id"], expires))
+        run("INSERT INTO subs(user_id,channel_id,expires) VALUES(?,?,?) ON CONFLICT(user_id,channel_id) "
+            "DO UPDATE SET expires=excluded.expires", (p["user_id"], plan["channel_id"], expires))
         run("UPDATE payments SET status='approved' WHERE id=?", (pid,))
         if p["coupon"]:
             run("UPDATE coupons SET used=used+1 WHERE code=?", (p["coupon"],))
@@ -324,7 +380,7 @@ async def decide(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 p["user_id"],
                 f"{get('success')}\n\n📺 <b>{esc(plan['name'])}</b>\n🔗 {link.invite_link}\n\n"
                 f"⚠️ Ye link sirf <b>1 baar</b> aur 24 ghante tak chalega.\n"
-                f"⏳ Valid till: {time.strftime('%d %b %Y', time.localtime(expires))}",
+                f"⏳ Valid till: {time.strftime('%d %b %Y', time.localtime(expires))}" + contact_line(),
                 parse_mode="HTML")
             status = "✅ APPROVED"
         except Exception as e:
@@ -350,7 +406,7 @@ async def expire_job(context: ContextTypes.DEFAULT_TYPE):
         run("DELETE FROM subs WHERE user_id=? AND channel_id=?", (r["user_id"], r["channel_id"]))
         try:
             await context.bot.send_message(
-                r["user_id"], f"⏰ <b>{esc(r['name'])}</b> ki subscription khatam ho gayi. Renew ke liye /start dabao.",
+                r["user_id"], f"⏰ <b>{esc(r['name'])}</b> ki subscription khatam ho gayi. Renew ke liye /start dabao." + contact_line(),
                 parse_mode="HTML")
         except Exception:
             pass
