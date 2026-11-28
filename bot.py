@@ -8,7 +8,8 @@ Telegram Paid Channel Subscription Bot  (MongoDB version)
 
 ENV: BOT_TOKEN, ADMIN_IDS (comma), DATABASE_URL (MongoDB url), CONTACT_USERNAME, DB_NAME (optional)
 """
-import io, os, time, html, logging
+import io, os, time, html, logging, asyncio, threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import quote
 
 import qrcode
@@ -519,7 +520,34 @@ async def admin_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ---------------------------------------------------------------- main
+def start_health_server():
+    """Render Web Service ko port chahiye. PORT env ho to chhota HTTP server chalu karo."""
+    port = os.getenv("PORT")
+    if not port:
+        return
+
+    class H(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def do_HEAD(self):
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    threading.Thread(target=HTTPServer(("0.0.0.0", int(port)), H).serve_forever, daemon=True).start()
+
+
 def main():
+    try:
+        asyncio.get_event_loop()
+    except RuntimeError:                      # Python 3.14 fix
+        asyncio.set_event_loop(asyncio.new_event_loop())
+    start_health_server()
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", home))
     app.add_handler(CommandHandler("admin", admin_cmd))
