@@ -1,4 +1,2 @@
-pyTelegramBotAPI
-pymongo[srv]
-apscheduler
-flask
+python-telegram-bot[job-queue]==21.6
+qrcode[pil]==7.4.2
