@@ -1,20 +1,20 @@
 """
-Telegram Paid Channel Subscription Bot  (MongoDB version)
-- Multi channel, multi plan (price + days)
-- UPI QR per amount, screenshot -> admin approve/reject
-- One-time invite link after approval
-- Coupons (percent / flat), auto-expiry removal
-- Full admin panel (/admin): channels, plans, coupons, UPI, texts
+Telegram Paid Channel Subscription Bot  (MongoDB, UPI QR)  - Banking Titanss flow
+Home -> Buy Plans -> Channel -> Plan -> Checkout (QR) -> Payment Done (screenshot) -> Admin approve -> one-time link
+Admin panel (/admin): channels (rename/description), plans (name/days/price), coupons,
+UPI, brand, texts, banners (photo/GIF per screen)
 
 ENV: BOT_TOKEN, ADMIN_IDS (comma), DATABASE_URL (MongoDB url), CONTACT_USERNAME, DB_NAME (optional)
 """
-import io, os, time, html, logging, asyncio, threading
+import io, os, re, time, html, logging, asyncio, threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import quote
 
 import qrcode
 from pymongo import MongoClient, ReturnDocument
-from telegram import InlineKeyboardButton as Btn, InlineKeyboardMarkup as Markup, Update
+from telegram import (InlineKeyboardButton as Btn, InlineKeyboardMarkup as Markup, Update,
+                      InputMediaPhoto, InputMediaAnimation, InputMediaVideo)
+from telegram.error import BadRequest
 from telegram.ext import (Application, CommandHandler, CallbackQueryHandler,
                           MessageHandler, ContextTypes, filters)
 
@@ -24,6 +24,7 @@ MONGO_URL = (os.getenv("DATABASE_URL") or os.getenv("MONGO_URL") or "").strip()
 DB_NAME = os.getenv("DB_NAME", "subbot")
 CONTACT = os.getenv("CONTACT_USERNAME", "").strip().lstrip("@")
 DEFAULT_UPI = "acharjee-1@ptaxis"
+LIFETIME_DAYS = 3650
 
 logging.basicConfig(level=logging.INFO)
 esc = html.escape
@@ -35,11 +36,16 @@ NOID = {"_id": 0}
 
 DEFAULTS = {
     "upi": DEFAULT_UPI,
-    "payee": "Premium Channels",
-    "welcome": "👋 <b>Welcome!</b>\nNeeche saare premium channels ke price aur time diye hain. Channel chuno aur plan select karo.",
-    "pay_note": "Upar QR scan karke ya UPI ID pe payment karo, phir payment ka <b>screenshot yahin bhejo</b>.",
+    "payee": "Banking Titanss",
+    "brand": "BANKING TITANSS",
+    "welcome": "<i>Choose an option below.</i>",
+    "pay_note": "Payment ka successful screenshot save karo, is chat me wapas aao aur "
+                "<b>Payment Done · Upload Screenshot</b> dabao. UTR / transaction ID saaf dikhna chahiye.",
     "success": "🎉 Payment approve ho gaya! Neeche aapka one-time join link hai.",
 }
+BANNER_KEYS = [("all", "🌐 All screens (default)"), ("home", "🏠 Home / My Plans / History"),
+               ("channels", "📺 Channel list"), ("plans", "💎 Channel plans"), ("plan", "🎫 Plan page")]
+HTML_KEYS = ("welcome", "pay_note", "success")
 
 
 def next_id(name):
@@ -57,6 +63,11 @@ def put(key, val):
     M.settings.update_one({"_id": key}, {"$set": {"value": val}}, upsert=True)
 
 
+def get_banner(key):
+    d = M.settings.find_one({"_id": "banner_" + key})
+    return d["value"] if d else None
+
+
 def channels_all():
     return list(M.channels.find({}, NOID).sort("id", 1))
 
@@ -70,38 +81,43 @@ def plans_of(cid):
 
 
 def plan_info(pid):
-    """plan + channel name + chat_id"""
     p = M.plans.find_one({"id": int(pid)}, NOID)
     if not p:
         return None
     c = channel(p["channel_id"]) or {}
     p["name"] = c.get("name", "?")
+    p["desc"] = c.get("desc", "")
     p["chat_id"] = c.get("chat_id")
     return p
+
+
+def plan_title(p):
+    return p.get("label") or ("Lifetime Validity" if p["days"] >= LIFETIME_DAYS else f"{p['days']} Days")
+
+
+def plan_dur(p):
+    return "Lifetime" if p["days"] >= LIFETIME_DAYS else f"{p['days']} days"
 
 
 def contact_line():
     return f"\n\n📞 Koi problem ho to contact karo: @{CONTACT}" if CONTACT else ""
 
 
-def contact_btn():
-    return [Btn("📞 Contact / Support", url=f"https://t.me/{CONTACT}")] if CONTACT else None
-
-
 def is_admin(uid):
     return uid in ADMINS
-
-
-def plan_label(p):
-    return f"{p['days']} Days – ₹{p['price']}"
 
 
 def fmt_date(ts):
     return time.strftime("%d %b %Y", time.localtime(ts))
 
 
-# ---------------------------------------------------------------- helpers
+def brand():
+    return esc(get("brand"))
+
+
+# ---------------------------------------------------------------- rendering helpers
 async def show(update, text, kb=None):
+    """plain text screen (admin panel)"""
     markup = Markup(kb) if kb else None
     qy = update.callback_query
     if qy:
@@ -112,6 +128,60 @@ async def show(update, text, kb=None):
             await qy.message.reply_text(text, reply_markup=markup, parse_mode="HTML")
     else:
         await update.effective_message.reply_text(text, reply_markup=markup, parse_mode="HTML")
+
+
+def media_obj(kind, media, caption):
+    cls = {"photo": InputMediaPhoto, "anim": InputMediaAnimation, "video": InputMediaVideo}[kind]
+    return cls(media, caption=caption, parse_mode="HTML")
+
+
+async def send_new(bot, chat_id, text, markup, bn):
+    if bn:
+        kind, m = bn
+        try:
+            if hasattr(m, "seek"):
+                m.seek(0)
+            fn = {"photo": bot.send_photo, "anim": bot.send_animation, "video": bot.send_video}[kind]
+            await fn(chat_id, m, caption=text, parse_mode="HTML", reply_markup=markup)
+            return
+        except Exception as e:
+            logging.warning("media send failed: %s", e)
+    await bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
+
+
+async def render(update, context, text, kb, key=None, media=None):
+    """User screen: banner (photo/GIF) + caption + buttons. Same message edit hota hai (KIYO jaisa)."""
+    markup = Markup(kb) if kb else None
+    bn = media
+    if bn is None and key:
+        b = get_banner(key) or get_banner("all")
+        if b:
+            bn = (b["type"], b["file_id"])
+    if bn and len(text) > 1024:
+        bn = None
+    qy = update.callback_query
+    chat_id = update.effective_chat.id
+    if qy:
+        msg = qy.message
+        has_media = bool(msg.photo or msg.animation or msg.video)
+        try:
+            if bn and has_media:
+                if hasattr(bn[1], "seek"):
+                    bn[1].seek(0)
+                await qy.edit_message_media(media_obj(bn[0], bn[1], text), reply_markup=markup)
+                return
+            if not bn and not has_media:
+                await qy.edit_message_text(text, reply_markup=markup, parse_mode="HTML")
+                return
+        except BadRequest as e:
+            if "not modified" in str(e).lower():
+                return
+            logging.info("edit failed, resend: %s", e)
+        try:
+            await msg.delete()
+        except Exception:
+            pass
+    await send_new(context.bot, chat_id, text, markup, bn)
 
 
 def make_qr(amount, note):
@@ -143,24 +213,112 @@ def final_price(price, c):
     return max(1, round(price))
 
 
-# ---------------------------------------------------------------- user side
+def calc(context, pid):
+    p = plan_info(pid)
+    ud = context.user_data
+    order = ud.get("order")
+    if not order or order["plan"] != pid:
+        order = ud["order"] = {"plan": pid, "coupon": None}
+    coupon = None
+    if order["coupon"]:
+        coupon, _ = check_coupon(order["coupon"])
+    return p, coupon, final_price(p["price"], coupon) if p else 0
+
+
+# ---------------------------------------------------------------- user screens
+def home_kb():
+    kb = [[Btn("💎 Buy Plans", callback_data="buy"), Btn("🎫 My Plans", callback_data="my")],
+          [Btn("🧾 Payment History", callback_data="hist")]]
+    if CONTACT:
+        kb.append([Btn("💬 Help & Support", url=f"https://t.me/{CONTACT}")])
+    return kb
+
+
 async def home(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.pop("await", None)
+    text = f"✦ <b>{brand()}</b>\nMembership\n\n{get('welcome')}"
+    await render(update, context, text, home_kb(), key="home")
+
+
+async def buy_screen(update, context):
     chs = channels_all()
     if not chs:
-        return await show(update, "Abhi koi channel available nahi hai.")
-    text = get("welcome") + "\n\n"
-    for c in chs:
-        text += f"📺 <b>{esc(c['name'])}</b>\n"
-        for p in plans_of(c["id"]):
-            text += f"   • {plan_label(p)}\n"
-        text += "\n"
-    text += contact_line()
-    kb = [[Btn(f"📺 {c['name']}", callback_data=f"ch:{c['id']}")] for c in chs]
-    kb.append([Btn("📋 My Subscriptions", callback_data="my")])
-    if contact_btn():
-        kb.append(contact_btn())
-    await show(update, text, kb)
+        return await render(update, context, "Abhi koi channel available nahi hai.",
+                            [[Btn("‹ Main menu", callback_data="home")]], key="channels")
+    text = (f"<b>{brand()} COLLECTION</b>\n📺 <b>Choose a channel</b>\n\n"
+            f"<i>Select a channel to see its plans.</i>")
+    kb = [[Btn(c["name"], callback_data=f"ch:{c['id']}")] for c in chs]
+    kb.append([Btn("‹ Main menu", callback_data="home")])
+    await render(update, context, text, kb, key="channels")
+
+
+async def channel_screen(update, context, cid):
+    c = channel(cid)
+    if not c:
+        return await buy_screen(update, context)
+    text = f"💎 <b>Channel plans</b>\n\n📺 <b>{esc(c['name'])}</b>\n"
+    if c.get("desc"):
+        text += f"\n{c['desc']}\n"
+    text += "\n<i>Select a plan below.</i>"
+    plans = plans_of(cid)
+    kb = [[Btn(f"🎫 {plan_title(p)} · ₹{p['price']} · {plan_dur(p)}", callback_data=f"pl:{p['id']}")] for p in plans]
+    kb.append([Btn("‹ Channels", callback_data="buy")])
+    kb.append([Btn("‹ Main menu", callback_data="home")])
+    await render(update, context, text, kb, key="plans")
+
+
+async def plan_screen(update, context, pid):
+    p, coupon, amount = calc(context, pid)
+    if not p:
+        return await buy_screen(update, context)
+    text = (f"🎫 <b>MEMBERSHIP PASS</b>\n\n<b>{esc(plan_title(p))}</b>\n📺 {esc(p['name'])}\n"
+            f"🏷 ₹{p['price']}  ·  ⏳ {plan_dur(p)}")
+    if coupon:
+        text += f"\n🎟 Coupon <b>{esc(coupon['code'])}</b> lagaya → <b>₹{amount}</b>"
+    if p.get("desc"):
+        text += f"\n\n📺 <b>About this channel</b>\n{p['desc']}"
+    kb = [[Btn(f"💳 Buy Now · ₹{amount}", callback_data=f"pay:{pid}")],
+          [Btn("🎟 Coupon lagao", callback_data=f"cp:{pid}")],
+          [Btn("‹ Channel Plans", callback_data=f"ch:{p['channel_id']}")]]
+    await render(update, context, text, kb, key="plan")
+
+
+async def checkout_screen(update, context, pid):
+    p, coupon, amount = calc(context, pid)
+    if not p:
+        return await buy_screen(update, context)
+    uid = update.effective_user.id
+    M.pending.replace_one({"user_id": uid}, {
+        "user_id": uid, "plan": pid, "amount": amount, "coupon": coupon["code"] if coupon else None,
+        "title": f"{p['name']} · {plan_title(p)}", "created": int(time.time())}, upsert=True)
+    text = (f"💳 <b>CHECKOUT</b>\n<b>Pay and send your reference</b>\n\n"
+            f"Pay exactly <b>₹{amount}</b> – QR scan karo ya UPI ID pe bhejo:\n"
+            f"<code>{esc(get('upi'))}</code>\n\n{get('pay_note')}{contact_line()}")
+    kb = [[Btn("📎 Payment Done · Upload Screenshot", callback_data="done")],
+          [Btn("‹ Main menu", callback_data="home")]]
+    await render(update, context, text, kb, media=("photo", make_qr(amount, f"Sub{pid}")))
+
+
+async def my_screen(update, context):
+    now = int(time.time())
+    lines = []
+    for r in M.subs.find({"user_id": update.effective_user.id}, NOID):
+        c = channel(r["channel_id"])
+        if c and r["expires"] > now:
+            until = "Lifetime" if r["expires"] - now > (LIFETIME_DAYS - 400) * 86400 else f"{fmt_date(r['expires'])} tak"
+            lines.append(f"📺 <b>{esc(c['name'])}</b>\n     ⏳ {until}")
+    text = "🎫 <b>My Plans</b>\n\n" + ("\n\n".join(lines) if lines else "Abhi koi active plan nahi hai.")
+    await render(update, context, text, [[Btn("💎 Buy Plans", callback_data="buy")],
+                                         [Btn("‹ Main menu", callback_data="home")]], key="home")
+
+
+async def hist_screen(update, context):
+    icon = {"pending": "⏳", "approved": "✅", "rejected": "❌"}
+    rows = list(M.payments.find({"user_id": update.effective_user.id}, NOID).sort("id", -1).limit(10))
+    lines = [f"{icon.get(r['status'], '•')} <b>#{r['id']}</b> · {esc(r.get('title', 'Plan'))} · ₹{r['amount']}\n"
+             f"     {fmt_date(r['created'])} · {r['status']}" for r in rows]
+    text = "🧾 <b>Payment History</b>\n\n" + ("\n\n".join(lines) if lines else "Abhi koi payment nahi hai.")
+    await render(update, context, text, [[Btn("‹ Main menu", callback_data="home")]], key="home")
 
 
 async def user_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -168,62 +326,33 @@ async def user_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await qy.answer()
     d = qy.data.split(":")
     cmd = d[0]
-    ud = context.user_data
-
     if cmd == "home":
         return await home(update, context)
-
+    if cmd == "buy":
+        return await buy_screen(update, context)
     if cmd == "my":
-        lines = []
-        for r in M.subs.find({"user_id": qy.from_user.id}, NOID):
-            c = channel(r["channel_id"])
-            if c:
-                lines.append(f"• {esc(c['name'])} – {fmt_date(r['expires'])} tak")
-        text = "📋 <b>Aapki subscriptions</b>\n\n" + ("\n".join(lines) if lines else "Abhi koi active subscription nahi.")
-        return await show(update, text, [[Btn("⬅️ Back", callback_data="home")]])
-
+        return await my_screen(update, context)
+    if cmd == "hist":
+        return await hist_screen(update, context)
     if cmd == "ch":
-        c = channel(d[1])
-        if not c:
-            return await home(update, context)
-        kb = [[Btn(plan_label(p), callback_data=f"pl:{p['id']}")] for p in plans_of(d[1])]
-        kb.append([Btn("⬅️ Back", callback_data="home")])
-        return await show(update, f"📺 <b>{esc(c['name'])}</b>\nPlan chuno:", kb)
-
-    if cmd in ("pl", "cp", "pay"):
-        pid = int(d[1])
-        p = plan_info(pid)
-        if not p:
-            return await show(update, "Plan nahi mila.")
-        order = ud.get("order")
-        if not order or order["plan"] != pid:
-            order = ud["order"] = {"plan": pid, "coupon": None}
-        coupon = None
-        if order["coupon"]:
-            coupon, _ = check_coupon(order["coupon"])
-        amount = final_price(p["price"], coupon)
-
-        if cmd == "cp":
-            ud["await"] = "coupon"
-            return await show(update, "🎟 Apna coupon code bhejo:")
-
-        if cmd == "pl":
-            text = f"📺 <b>{esc(p['name'])}</b>\n⏳ {p['days']} Days\n💰 Price: ₹{p['price']}"
-            if coupon:
-                text += f"\n🎟 Coupon <b>{esc(coupon['code'])}</b> lagaya\n✅ Final: <b>₹{amount}</b>"
-            kb = [[Btn("🎟 Coupon lagao", callback_data=f"cp:{pid}")],
-                  [Btn(f"💳 Pay ₹{amount}", callback_data=f"pay:{pid}")],
-                  [Btn("⬅️ Back", callback_data=f"ch:{p['channel_id']}")]]
-            return await show(update, text, kb)
-
-        if cmd == "pay":
-            ud["paying"] = {"plan": pid, "amount": amount, "coupon": coupon["code"] if coupon else None}
-            caption = (f"💳 <b>₹{amount}</b> pay karo – {esc(p['name'])} ({p['days']} Days)\n\n"
-                       f"UPI ID: <code>{esc(get('upi'))}</code>\n\n{get('pay_note')}{contact_line()}")
-            await qy.message.reply_photo(make_qr(amount, f"Sub{pid}"), caption=caption, parse_mode="HTML",
-                                         reply_markup=Markup([[Btn("❌ Cancel", callback_data="home")]]))
+        return await channel_screen(update, context, int(d[1]))
+    if cmd == "pl":
+        return await plan_screen(update, context, int(d[1]))
+    if cmd == "pay":
+        return await checkout_screen(update, context, int(d[1]))
+    if cmd == "cp":
+        context.user_data["order"] = {"plan": int(d[1]), "coupon": None}
+        context.user_data["await"] = "coupon"
+        return await qy.message.reply_text("🎟 Apna coupon code bhejo:")
+    if cmd == "done":
+        if not M.pending.find_one({"user_id": qy.from_user.id}):
+            return await qy.message.reply_text("Order nahi mila. /start karke dobara plan chuno.")
+        return await qy.message.reply_text(
+            "📎 Ab payment ka <b>screenshot</b> yahin bhejo.\nUTR / transaction ID saaf dikhna chahiye.",
+            parse_mode="HTML")
 
 
+# ---------------------------------------------------------------- text input (user coupon + admin inputs)
 async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ud = context.user_data
     mode = ud.get("await")
@@ -232,21 +361,15 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not mode:
         return await home(update, context)
 
-    # ---- user: coupon
     if mode == "coupon":
         ud.pop("await")
         c, err = check_coupon(txt)
         if err:
             return await update.message.reply_text(err)
         ud["order"]["coupon"] = c["code"]
-        pid = ud["order"]["plan"]
-        p = plan_info(pid)
-        amount = final_price(p["price"], c)
-        return await update.message.reply_text(
-            f"✅ Coupon lag gaya! Final price: ₹{amount}",
-            reply_markup=Markup([[Btn(f"💳 Pay ₹{amount}", callback_data=f"pay:{pid}")]]))
+        await update.message.reply_text("✅ Coupon lag gaya!")
+        return await plan_screen(update, context, ud["order"]["plan"])
 
-    # ---- admin inputs
     if not is_admin(uid):
         return
     ud.pop("await")
@@ -255,25 +378,33 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if mode == "addch":
             m = update.message
             fo = getattr(m, "forward_origin", None)
-            if fo is not None and getattr(fo, "chat", None):
-                chat_id = fo.chat.id
-            else:
-                chat_id = int(txt)
+            chat_id = fo.chat.id if fo is not None and getattr(fo, "chat", None) else int(txt)
             chat = await context.bot.get_chat(chat_id)
             cid = next_id("channels")
-            M.channels.insert_one({"id": cid, "chat_id": chat_id, "name": chat.title})
+            M.channels.insert_one({"id": cid, "chat_id": chat_id, "name": chat.title, "desc": ""})
             return await m.reply_text(f"✅ Channel add: {chat.title}\nAb plan add karo.",
                                       reply_markup=Markup([[Btn("➕ Plan add", callback_data=f"a:addpl:{cid}")]]))
         if mode.startswith("addpl:"):
             cid = int(mode.split(":")[1])
-            days, price = txt.split()
-            M.plans.insert_one({"id": next_id("plans"), "channel_id": cid, "days": int(days), "price": int(price)})
+            mt = re.match(r"^\D*?(\d+)\D*?(\d+)\s*(.*)$", txt, re.S)
+            days, price, label = int(mt.group(1)), int(mt.group(2)), mt.group(3).strip(" ()-·,.")
+            M.plans.insert_one({"id": next_id("plans"), "channel_id": cid, "days": days, "price": price,
+                                "label": label})
             return await update.message.reply_text("✅ Plan add ho gaya.", reply_markup=Markup(
                 [[Btn("➕ Ek aur plan", callback_data=f"a:addpl:{cid}")],
                  [Btn("⬅️ Admin Panel", callback_data="a:home")]]))
         if mode.startswith("pr:"):
-            M.plans.update_one({"id": int(mode.split(":")[1])}, {"$set": {"price": int(txt)}})
+            M.plans.update_one({"id": int(mode.split(":")[1])}, {"$set": {"price": int(re.findall(r"\d+", txt)[0])}})
             return await update.message.reply_text("✅ Price update ho gaya.", reply_markup=back)
+        if mode.startswith("pn:"):
+            M.plans.update_one({"id": int(mode.split(":")[1])}, {"$set": {"label": txt}})
+            return await update.message.reply_text("✅ Plan ka naam update ho gaya.", reply_markup=back)
+        if mode.startswith("chn:"):
+            M.channels.update_one({"id": int(mode.split(":")[1])}, {"$set": {"name": txt}})
+            return await update.message.reply_text("✅ Channel ka naam update ho gaya.", reply_markup=back)
+        if mode.startswith("chd:"):
+            M.channels.update_one({"id": int(mode.split(":")[1])}, {"$set": {"desc": update.message.text_html}})
+            return await update.message.reply_text("✅ Description save ho gaya.", reply_markup=back)
         if mode == "addcp":
             parts = txt.split()
             code, val = parts[0].upper(), parts[1]
@@ -284,35 +415,55 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return await update.message.reply_text(f"✅ Coupon {code} ban gaya.", reply_markup=back)
         if mode.startswith("set:"):
             key = mode.split(":")[1]
-            put(key, update.message.text_html if key in ("welcome", "pay_note", "success") else txt)
+            put(key, update.message.text_html if key in HTML_KEYS else txt)
             return await update.message.reply_text("✅ Save ho gaya.", reply_markup=back)
     except Exception as e:
         await update.message.reply_text(f"❌ Format galat hai ya error: {e}", reply_markup=back)
 
 
-async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+# ---------------------------------------------------------------- media input (payment screenshot / admin banner)
+async def media_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ud = context.user_data
-    pay = ud.get("paying")
     m = update.message
-    if not pay:
-        return await m.reply_text("Pehle /start karke plan select karo aur pay karo.")
+    u = update.effective_user
+    mode = ud.get("await") or ""
+
+    if is_admin(u.id) and mode == "addch":          # forwarded photo/video post se channel add
+        return await text_handler(update, context)
+
+    if is_admin(u.id) and mode.startswith("banner:"):
+        key = mode.split(":")[1]
+        if m.animation:
+            kind, fid = "anim", m.animation.file_id
+        elif m.photo:
+            kind, fid = "photo", m.photo[-1].file_id
+        elif m.video:
+            kind, fid = "video", m.video.file_id
+        else:
+            return await m.reply_text("Photo ya GIF bhejo.")
+        M.settings.update_one({"_id": "banner_" + key}, {"$set": {"value": {"file_id": fid, "type": kind}}}, upsert=True)
+        ud.pop("await", None)
+        return await m.reply_text("✅ Banner set ho gaya.", reply_markup=Markup([[Btn("🖼 Banners", callback_data="a:bn")]]))
+
+    # ---- payment screenshot
+    pay = M.pending.find_one({"user_id": u.id}, NOID)
     if m.photo:
         file_id, ftype = m.photo[-1].file_id, "photo"
     elif m.document and (m.document.mime_type or "").startswith("image"):
         file_id, ftype = m.document.file_id, "doc"
     else:
         return
-    u = update.effective_user
+    if not pay:
+        return await m.reply_text("Pehle /start karke plan select karo aur pay karo.")
     pid = next_id("payments")
     M.payments.insert_one({"id": pid, "user_id": u.id, "username": u.username or "", "plan_id": pay["plan"],
-                           "amount": pay["amount"], "coupon": pay["coupon"], "file_id": file_id,
-                           "ftype": ftype, "status": "pending", "created": int(time.time())})
-    ud.pop("paying", None)
+                           "amount": pay["amount"], "coupon": pay["coupon"], "title": pay["title"],
+                           "file_id": file_id, "ftype": ftype, "status": "pending", "created": int(time.time())})
+    M.pending.delete_one({"user_id": u.id})
     ud.pop("order", None)
-    p = plan_info(pay["plan"])
     caption = (f"💰 <b>New Payment #{pid}</b>\n👤 {esc(u.full_name)} "
                f"{'(@' + u.username + ')' if u.username else ''} <code>{u.id}</code>\n"
-               f"📺 {esc(p['name'])} – {p['days']} Days\n💵 ₹{pay['amount']}"
+               f"📺 {esc(pay['title'])}\n💵 ₹{pay['amount']}"
                + (f"\n🎟 {esc(pay['coupon'])}" if pay["coupon"] else ""))
     kb = Markup([[Btn("✅ Approve", callback_data=f"ok:{pid}"), Btn("❌ Reject", callback_data=f"no:{pid}")]])
     for a in ADMINS:
@@ -335,7 +486,6 @@ async def decide(update: Update, context: ContextTypes.DEFAULT_TYPE):
     action, pid = qy.data.split(":")
     pid = int(pid)
     new_status = "approved" if action == "ok" else "rejected"
-    # atomic: sirf pending payment hi process hoga (double click safe)
     p = M.payments.find_one_and_update({"id": pid, "status": "pending"}, {"$set": {"status": new_status}},
                                        projection=NOID, return_document=ReturnDocument.BEFORE)
     if not p:
@@ -362,11 +512,12 @@ async def decide(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await context.bot.unban_chat_member(plan["chat_id"], p["user_id"], only_if_banned=True)
             link = await context.bot.create_chat_invite_link(plan["chat_id"], member_limit=1,
                                                              expire_date=now + 86400)
+            valid = "Lifetime" if plan["days"] >= LIFETIME_DAYS else fmt_date(expires)
             await context.bot.send_message(
                 p["user_id"],
                 f"{get('success')}\n\n📺 <b>{esc(plan['name'])}</b>\n🔗 {link.invite_link}\n\n"
                 f"⚠️ Ye link sirf <b>1 baar</b> aur 24 ghante tak chalega.\n"
-                f"⏳ Valid till: {fmt_date(expires)}" + contact_line(),
+                f"⏳ Valid till: {valid}" + contact_line(),
                 parse_mode="HTML")
             status = "✅ APPROVED"
         except Exception as e:
@@ -412,6 +563,7 @@ async def admin_home(update, context):
     kb = [[Btn("📺 Channels & Plans", callback_data="a:chs")],
           [Btn("➕ Channel add", callback_data="a:addch")],
           [Btn("🎟 Coupons", callback_data="a:cps")],
+          [Btn("🖼 Banners (photo/GIF)", callback_data="a:bn")],
           [Btn("⚙️ Settings / Design", callback_data="a:set")],
           [Btn("📊 Stats", callback_data="a:stats")]]
     await show(update, "🛠 <b>Admin Panel</b>", kb)
@@ -435,7 +587,7 @@ async def admin_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ud["await"] = "addch"
         return await show(update, "Channel ka <b>chat id</b> bhejo (jaise <code>-1001234567890</code>) "
                                   "ya channel ka koi message <b>forward</b> karo.\n\n⚠️ Pehle bot ko us channel me "
-                                  "<b>admin</b> banao (invite users permission ke saath).")
+                                  "<b>admin</b> banao (invite users + ban users permission ke saath).")
 
     if cmd == "chs":
         kb = [[Btn(f"📺 {c['name']}", callback_data=f"a:ch:{c['id']}")] for c in channels_all()]
@@ -444,24 +596,40 @@ async def admin_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if cmd == "ch":
         c = channel(d[2])
-        kb = []
+        kb = [[Btn("✏️ Naam", callback_data=f"a:chn:{d[2]}"), Btn("📝 Description", callback_data=f"a:chd:{d[2]}")]]
         for p in plans_of(d[2]):
-            kb.append([Btn(plan_label(p), callback_data="a:noop"),
-                       Btn("✏️ Price", callback_data=f"a:pr:{p['id']}"),
+            kb.append([Btn(f"🎫 {plan_title(p)} · ₹{p['price']} · {plan_dur(p)}", callback_data="a:noop")])
+            kb.append([Btn("✏️ Price", callback_data=f"a:pr:{p['id']}"),
+                       Btn("🏷 Naam", callback_data=f"a:pn:{p['id']}"),
                        Btn("🗑", callback_data=f"a:delpl:{p['id']}:{d[2]}")])
         kb.append([Btn("➕ Plan add", callback_data=f"a:addpl:{d[2]}")])
         kb.append([Btn("🗑 Channel delete", callback_data=f"a:delch:{d[2]}")])
         kb.append([Btn("⬅️ Back", callback_data="a:chs")])
-        return await show(update, f"📺 <b>{esc(c['name'])}</b>", kb)
+        desc = c.get("desc") or "(description nahi hai)"
+        return await show(update, f"📺 <b>{esc(c['name'])}</b>\n\n{desc}", kb)
+
+    if cmd == "chn":
+        ud["await"] = f"chn:{d[2]}"
+        return await show(update, "Channel ka naya naam bhejo (emoji bhi laga sakte ho):")
+
+    if cmd == "chd":
+        ud["await"] = f"chd:{d[2]}"
+        return await show(update, "Channel ka <b>description</b> bhejo (jo plan page par dikhega). "
+                                  "Bold/italic/quote formatting chalegi.\nExample: Batch included 🔻🔻")
 
     if cmd == "addpl":
         ud["await"] = f"addpl:{d[2]}"
-        return await show(update, "Plan bhejo format me: <code>days price</code>\nExample: <code>30 99</code> "
-                                  "(30 din ka ₹99)\nLifetime ke liye days = 3650")
+        return await show(update, "Plan bhejo: <code>days price naam</code>\n\n"
+                                  "• <code>30 99 1 Month</code>\n• <code>3650 150 Lifetime Validity</code>\n\n"
+                                  "Lifetime ke liye days = 3650. Naam optional hai.")
 
     if cmd == "pr":
         ud["await"] = f"pr:{d[2]}"
         return await show(update, "Naya price bhejo (sirf number):")
+
+    if cmd == "pn":
+        ud["await"] = f"pn:{d[2]}"
+        return await show(update, "Plan ka naya naam bhejo (jaise <code>1 Month</code>):")
 
     if cmd == "delpl":
         M.plans.delete_one({"id": int(d[2])})
@@ -497,18 +665,36 @@ async def admin_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
         M.coupons.delete_one({"code": d[2]})
         return await show(update, "🗑 Coupon delete ho gaya.", [[Btn("⬅️ Back", callback_data="a:cps")]])
 
+    if cmd == "bn":
+        if len(d) == 2:
+            kb = [[Btn(f"{'✅' if get_banner(k) else '➖'} {label}", callback_data=f"a:bn:{k}")] for k, label in BANNER_KEYS]
+            kb.append(back)
+            return await show(update, "🖼 <b>Banners</b>\nKis screen ka banner set karna hai?\n"
+                                      "(✅ = set hai). Har screen ka alag photo/GIF laga sakte ho; "
+                                      "jo set nahi hoga uspe 'All screens' wala dikhega.", kb)
+        key = d[2]
+        ud["await"] = f"banner:{key}"
+        return await show(update, "Ab <b>photo ya GIF</b> bhejo.",
+                          [[Btn("🗑 Banner hatao", callback_data=f"a:bnx:{key}")], [Btn("⬅️ Back", callback_data="a:bn")]])
+
+    if cmd == "bnx":
+        M.settings.delete_one({"_id": "banner_" + d[2]})
+        return await show(update, "🗑 Banner hata diya.", [[Btn("⬅️ Back", callback_data="a:bn")]])
+
     if cmd == "set":
         kb = [[Btn("💳 UPI ID", callback_data="a:set:upi")],
-              [Btn("🏷 Payee name", callback_data="a:set:payee")],
-              [Btn("👋 Welcome message", callback_data="a:set:welcome")],
-              [Btn("📝 Payment note (QR ke neeche)", callback_data="a:set:pay_note")],
+              [Btn("🏷 Payee name (UPI)", callback_data="a:set:payee")],
+              [Btn("✦ Brand name", callback_data="a:set:brand")],
+              [Btn("👋 Home text", callback_data="a:set:welcome")],
+              [Btn("📝 Checkout note", callback_data="a:set:pay_note")],
               [Btn("🎉 Success message", callback_data="a:set:success")], back]
-        text = f"⚙️ <b>Settings</b>\n\nUPI: <code>{esc(get('upi'))}</code>\nPayee: {esc(get('payee'))}"
+        text = (f"⚙️ <b>Settings</b>\n\nUPI: <code>{esc(get('upi'))}</code>\nPayee: {esc(get('payee'))}\n"
+                f"Brand: {esc(get('brand'))}")
         if len(d) == 2:
             return await show(update, text, kb)
         key = d[2]
         ud["await"] = f"set:{key}"
-        return await show(update, f"Naya <b>{key}</b> bhejo (HTML formatting bold/italic chalega):\n\nAbhi:\n{get(key)}")
+        return await show(update, f"Naya <b>{key}</b> bhejo:\n\nAbhi:\n{esc(str(get(key)))}")
 
     if cmd == "stats":
         users = len(M.subs.distinct("user_id"))
@@ -521,7 +707,6 @@ async def admin_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ---------------------------------------------------------------- main
 def start_health_server():
-    """Render Web Service ko port chahiye. PORT env ho to chhota HTTP server chalu karo."""
     port = os.getenv("PORT")
     if not port:
         return
@@ -553,8 +738,9 @@ def main():
     app.add_handler(CommandHandler("admin", admin_cmd))
     app.add_handler(CallbackQueryHandler(admin_cb, pattern=r"^a:"))
     app.add_handler(CallbackQueryHandler(decide, pattern=r"^(ok|no):"))
-    app.add_handler(CallbackQueryHandler(user_cb, pattern=r"^(home|my|ch|pl|cp|pay)"))
-    app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, photo_handler))
+    app.add_handler(CallbackQueryHandler(user_cb, pattern=r"^(home|buy|my|hist|ch|pl|cp|pay|done)"))
+    app.add_handler(MessageHandler(filters.PHOTO | filters.ANIMATION | filters.VIDEO | filters.Document.IMAGE,
+                                   media_handler))
     app.add_handler(MessageHandler((filters.TEXT & ~filters.COMMAND) | filters.FORWARDED, text_handler))
     app.job_queue.run_repeating(expire_job, interval=3600, first=30)
     app.run_polling()
