@@ -14,9 +14,9 @@ import qrcode
 from pymongo import MongoClient, ReturnDocument
 from telegram import (InlineKeyboardButton as Btn, InlineKeyboardMarkup as Markup, Update,
                       InputMediaPhoto, InputMediaAnimation, InputMediaVideo)
-from telegram.error import BadRequest
+from telegram.error import BadRequest, Forbidden, RetryAfter
 from telegram.ext import (Application, CommandHandler, CallbackQueryHandler,
-                          MessageHandler, ContextTypes, filters)
+                          MessageHandler, TypeHandler, ContextTypes, filters)
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "PUT_YOUR_BOT_TOKEN")
 ADMINS = {int(x) for x in os.getenv("ADMIN_IDS", "123456789").split(",") if x.strip()}
@@ -194,13 +194,26 @@ def make_qr(amount, note):
     return buf
 
 
-def check_coupon(code):
+def check_coupon(code, channel_id=None):
     c = M.coupons.find_one({"code": code.strip().upper()}, NOID)
     if not c:
         return None, "❌ Coupon galat hai."
     if c["max_uses"] and c["used"] >= c["max_uses"]:
         return None, "❌ Is coupon ki limit khatam ho gayi."
+    cc = c.get("channel_id")                      # None = sab channels pe valid
+    if cc and channel_id is not None and int(cc) != int(channel_id):
+        ch = channel(cc)
+        return None, f"❌ Ye coupon sirf '{ch['name'] if ch else 'dusre channel'}' pe chalega."
     return c, None
+
+
+def all_user_ids():
+    """Jisne bhi bot start kiya (users) + purane subscribers/payers jo users collection me nahi hain."""
+    blocked = {d["_id"] for d in M.users.find({"blocked": True}, {"_id": 1})}
+    ids = {d["_id"] for d in M.users.find({}, {"_id": 1})}
+    for col in (M.subs, M.payments, M.pending):
+        ids.update(col.distinct("user_id"))
+    return list(ids - blocked)
 
 
 def final_price(price, c):
@@ -221,7 +234,7 @@ def calc(context, pid):
         order = ud["order"] = {"plan": pid, "coupon": None}
     coupon = None
     if order["coupon"]:
-        coupon, _ = check_coupon(order["coupon"])
+        coupon, _ = check_coupon(order["coupon"], p["channel_id"] if p else None)
     return p, coupon, final_price(p["price"], coupon) if p else 0
 
 
@@ -363,7 +376,8 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if mode == "coupon":
         ud.pop("await")
-        c, err = check_coupon(txt)
+        pl = plan_info(ud["order"]["plan"])
+        c, err = check_coupon(txt, pl["channel_id"] if pl else None)
         if err:
             return await update.message.reply_text(err)
         ud["order"]["coupon"] = c["code"]
@@ -410,9 +424,12 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             code, val = parts[0].upper(), parts[1]
             kind = "percent" if val.endswith("%") else "flat"
             max_uses = int(parts[2]) if len(parts) > 2 else 0
-            M.coupons.replace_one({"code": code}, {"code": code, "kind": kind, "value": int(val.rstrip("%")),
-                                                   "max_uses": max_uses, "used": 0}, upsert=True)
-            return await update.message.reply_text(f"✅ Coupon {code} ban gaya.", reply_markup=back)
+            ud["newcp"] = {"code": code, "kind": kind, "value": int(val.rstrip("%")),
+                           "max_uses": max_uses, "used": 0}
+            kb = [[Btn("🌐 Sab channels", callback_data="a:cpch:0")]]
+            kb += [[Btn(f"📺 {c['name']}", callback_data=f"a:cpch:{c['id']}")] for c in channels_all()]
+            return await update.message.reply_text(f"🎟 <b>{esc(code)}</b> kis channel pe chalega?",
+                                                   parse_mode="HTML", reply_markup=Markup(kb))
         if mode.startswith("set:"):
             key = mode.split(":")[1]
             put(key, update.message.text_html if key in HTML_KEYS else txt)
@@ -647,7 +664,9 @@ async def admin_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
         for c in rows:
             val = f"{c['value']}%" if c["kind"] == "percent" else f"₹{c['value']}"
             lim = c["max_uses"] or "∞"
-            text += f"• <code>{esc(c['code'])}</code> – {val} off ({c['used']}/{lim} used)\n"
+            chn = channel(c["channel_id"]) if c.get("channel_id") else None
+            scope = f"📺 {esc(chn['name'])}" if chn else "🌐 sab channels"
+            text += f"• <code>{esc(c['code'])}</code> – {val} off ({c['used']}/{lim} used) · {scope}\n"
             kb.append([Btn(f"🗑 {c['code']}", callback_data=f"a:delcp:{c['code']}")])
         if not rows:
             text += "Koi coupon nahi.\n"
@@ -659,7 +678,20 @@ async def admin_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ud["await"] = "addcp"
         return await show(update, "Coupon format: <code>CODE VALUE [LIMIT]</code>\n"
                                   "• 20% off: <code>SAVE20 20%</code>\n• ₹50 off: <code>FLAT50 50</code>\n"
-                                  "• 10 log ke liye: <code>SAVE20 20% 10</code>")
+                                  "• 10 log ke liye: <code>SAVE20 20% 10</code>\n\nPhir aap channel chunoge (ek channel ya sab).")
+
+    if cmd == "cpch":
+        cp = ud.pop("newcp", None)
+        if not cp:
+            return await show(update, "Session expire ho gaya, coupon dobara add karo.",
+                              [[Btn("🎟 Coupons", callback_data="a:cps")]])
+        cid = int(d[2])
+        cp["channel_id"] = cid or None
+        M.coupons.replace_one({"code": cp["code"]}, cp, upsert=True)
+        chn = channel(cid) if cid else None
+        scope = f"sirf <b>{esc(chn['name'])}</b>" if chn else "<b>sab channels</b>"
+        return await show(update, f"✅ Coupon <code>{esc(cp['code'])}</code> ban gaya – {scope} pe valid.",
+                          [[Btn("🎟 Coupons", callback_data="a:cps")], back])
 
     if cmd == "delcp":
         M.coupons.delete_one({"code": d[2]})
@@ -702,7 +734,81 @@ async def admin_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
                                          {"$group": {"_id": None, "t": {"$sum": "$amount"}}}]))
         rev = agg[0]["t"] if agg else 0
         pend = M.payments.count_documents({"status": "pending"})
-        return await show(update, f"📊 Active subscribers: {users}\n💰 Total revenue: ₹{rev}\n⏳ Pending: {pend}", [back])
+        return await show(update, f"👥 Bot users: {len(all_user_ids())}\n📊 Active subscribers: {users}\n💰 Total revenue: ₹{rev}\n⏳ Pending: {pend}", [back])
+
+
+# ---------------------------------------------------------------- users tracking + /broadcast
+async def track_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    u, ch = update.effective_user, update.effective_chat
+    if u and not u.is_bot and ch and ch.type == "private":
+        M.users.update_one({"_id": u.id},
+                           {"$set": {"name": u.full_name, "username": u.username or "", "blocked": False},
+                            "$setOnInsert": {"joined": int(time.time())}}, upsert=True)
+
+
+async def broadcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/broadcast <text>   ya   kisi bhi message (photo/video/text) ko reply karke /broadcast"""
+    if not is_admin(update.effective_user.id):
+        return
+    m = update.message
+    r = m.reply_to_message
+    if r:
+        bc = {"kind": "copy", "chat": r.chat_id, "mid": r.message_id}
+        await context.bot.copy_message(m.chat_id, r.chat_id, r.message_id)
+    else:
+        text = re.sub(r"^/broadcast(@\w+)?\s*", "", m.text_html or "", count=1).strip()
+        if not text:
+            return await m.reply_text("Usage:\n<code>/broadcast aapka message</code>\n\nYa kisi bhi message "
+                                      "(photo/video/text) ko <b>reply</b> karke <code>/broadcast</code> likho.",
+                                      parse_mode="HTML")
+        bc = {"kind": "text", "text": text}
+        await m.reply_text(text, parse_mode="HTML")
+    context.user_data["bc"] = bc
+    await m.reply_text(f"👆 Ye preview hai. <b>{len(all_user_ids())}</b> users ko bhejna hai?", parse_mode="HTML",
+                       reply_markup=Markup([[Btn("✅ Send", callback_data="bc:yes"),
+                                             Btn("❌ Cancel", callback_data="bc:no")]]))
+
+
+async def broadcast_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    qy = update.callback_query
+    if not is_admin(qy.from_user.id):
+        return await qy.answer("Only admin", show_alert=True)
+    bc = context.user_data.pop("bc", None)
+    await qy.answer()
+    if qy.data == "bc:no" or not bc:
+        return await qy.edit_message_text("❌ Broadcast cancel." if qy.data == "bc:no"
+                                          else "Session expire ho gaya, /broadcast dobara do.")
+    await qy.edit_message_text("📤 Broadcast shuru ho gaya. Khatam hone par report aayegi.")
+    context.application.create_task(run_broadcast(context.bot, qy.from_user.id, bc))
+
+
+async def run_broadcast(bot, admin_id, bc):
+    ids = all_user_ids()
+    ok = fail = blocked = 0
+    for uid in ids:
+        for attempt in (1, 2):
+            try:
+                if bc["kind"] == "copy":
+                    await bot.copy_message(uid, bc["chat"], bc["mid"])
+                else:
+                    await bot.send_message(uid, bc["text"], parse_mode="HTML")
+                ok += 1
+            except RetryAfter as e:
+                await asyncio.sleep(e.retry_after + 1)
+                if attempt == 1:
+                    continue
+                fail += 1
+            except Forbidden:
+                M.users.update_one({"_id": uid}, {"$set": {"blocked": True}}, upsert=True)
+                blocked += 1
+            except Exception as e:
+                logging.warning("broadcast fail %s: %s", uid, e)
+                fail += 1
+            break
+        await asyncio.sleep(0.05)               # ~20 msg/sec, Telegram limit se neeche
+    await bot.send_message(admin_id, f"📢 <b>Broadcast complete</b>\n\n✅ Delivered: {ok}\n"
+                                     f"🚫 Bot block kiya: {blocked}\n⚠️ Failed: {fail}\n👥 Total: {len(ids)}",
+                           parse_mode="HTML")
 
 
 # ---------------------------------------------------------------- main
@@ -734,7 +840,10 @@ def main():
         asyncio.set_event_loop(asyncio.new_event_loop())
     start_health_server()
     app = Application.builder().token(BOT_TOKEN).build()
+    app.add_handler(TypeHandler(Update, track_user), group=-1)
     app.add_handler(CommandHandler("start", home))
+    app.add_handler(CommandHandler("broadcast", broadcast_cmd))
+    app.add_handler(CallbackQueryHandler(broadcast_cb, pattern=r"^bc:"))
     app.add_handler(CommandHandler("admin", admin_cmd))
     app.add_handler(CallbackQueryHandler(admin_cb, pattern=r"^a:"))
     app.add_handler(CallbackQueryHandler(decide, pattern=r"^(ok|no):"))
